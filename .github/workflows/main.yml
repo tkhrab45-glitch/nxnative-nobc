@@ -1,33 +1,8 @@
-name: NxNative - Naruto Storm 4 (iPhone 13) + Mod Support
+name: NxNative - iOS Builder (Gofile)
 
 on:
   workflow_dispatch:
     inputs:
-      game_url:
-        description: "🔗 ลิงก์เกม Google Drive (.nsp/.xci/.nsz/.zip/.rar)"
-        required: true
-        type: string
-        default: ""
-      keys_url:
-        description: "🔑 ลิงก์ไฟล์ prod.keys บน Google Drive"
-        required: true
-        type: string
-        default: ""
-      update_url:
-        description: "⬆️ ลิงก์ Update (ถ้ามี)"
-        required: false
-        type: string
-        default: ""
-      dlc_url:
-        description: "📦 ลิงก์ DLC (ถ้ามี)"
-        required: false
-        type: string
-        default: ""
-      mod_url:
-        description: "🛠️ ลิงก์ Mod .zip/.rar (ถ้ามี)"
-        required: false
-        type: string
-        default: ""
       device:
         description: "Choose the target device and texture support path"
         required: true
@@ -37,12 +12,12 @@ on:
           - "iPhone 15 or older (BC fallback)"
           - "iPhone 15 Pro/Pro Max or newer (standard)"
       profile_id:
-        description: "Game title ID (16 hex characters)"
+        description: "Game title ID (16 hex characters, optional - leave blank to auto-detect)"
         required: false
         type: string
-        default: "01006CF00CF60000"
+        default: ""
       low_memory_mode:
-        description: "true = lock handheld mode, no upscale and 30 fps into the app. false = bake none of them, so resolution and fps can be changed in the app"
+        description: "true = lock handheld mode, no upscale and 30 fps into the app. false = bake none of them"
         required: true
         type: choice
         default: "false"
@@ -59,24 +34,19 @@ on:
         required: true
         type: boolean
         default: true
-      publish_romfs:
-        description: "Also publish RomFS.img in the release (split into 1.9 GB parts because GitHub allows 2 GB per file)"
-        required: true
-        type: boolean
-        default: false
       diagnostics_only:
         description: "Only collect tool diagnostics (no game download, no IPA build)"
         required: true
         type: boolean
         default: false
       extra_env:
-        description: "Optional extra DM_ settings baked into the app, separated by semicolons (example: DM_PSO_PREBUILD=0;DM_FPS_TARGET=30)"
+        description: "Optional extra DM_ settings separated by semicolons (example: DM_PSO_PREBUILD=0;DM_FPS_TARGET=30)"
         required: false
         type: string
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -130,7 +100,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install xcodegen zstd spirv-cross glslang unar
+          brew install xcodegen zstd spirv-cross glslang unar jq
           xcodebuild -downloadComponent MetalToolchain || true
           xcrun metal --version || true
           python -m pip install --upgrade pip
@@ -154,14 +124,13 @@ jobs:
           ls -la own_repo > "$D/own_repo_listing.txt" 2>&1 || true
           cat "$D/own_repo_listing.txt"
 
-      - name: Download game files, keys, and mods
+      - name: Download game files and keys
         if: ${{ !inputs.diagnostics_only }}
         env:
-          GAME_URL: ${{ inputs.game_url || secrets.Game_URL }}
-          UPDATE_URL: ${{ inputs.update_url || secrets.Update_URL }}
-          DLC_URL: ${{ inputs.dlc_url || secrets.DLC_URL }}
-          KEYS_URL: ${{ inputs.keys_url || secrets.Keys_URL }}
-          MOD_URL: ${{ inputs.mod_url || secrets.Mod_URL }}
+          GAME_URL: ${{ secrets.Game_URL }}
+          UPDATE_URL: ${{ secrets.Update_URL }}
+          DLC_URL: ${{ secrets.DLC_URL }}
+          KEYS_URL: ${{ secrets.Keys_URL }}
         shell: bash
         run: |
           set -euo pipefail
@@ -188,7 +157,7 @@ jobs:
           query = parse_qs(parsed.query)
           file_id = None
 
-          if "google" in parsed.netloc.lower():
+          if parsed.netloc.lower() in ("google.com", "google.com"):
               match = re.search(r"/file/d/([^/]+)", parsed.path)
               if match:
                   file_id = match.group(1)
@@ -225,23 +194,18 @@ jobs:
             download_file "$DLC_URL" "$WORK/dlc.download"
           fi
 
-          if [[ -n "${MOD_URL:-}" ]]; then
-            download_file "$MOD_URL" "$WORK/mod.download"
-          fi
-
           chmod 600 "$WORK/prod.keys"
 
-      - name: Extract archives and prepare Game Packages (move, not copy)
+      - name: Extract archives and prepare Game Packages
         if: ${{ !inputs.diagnostics_only }}
         shell: bash
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/nxnative"
           GAME_DIR="$RUNNER_TEMP/GameFiles"
-          MOD_DIR="$RUNNER_TEMP/ModFiles"
-          mkdir -p "$GAME_DIR" "$MOD_DIR"
+          mkdir -p "$GAME_DIR"
 
-          python - "$WORK" "$GAME_DIR" "$MOD_DIR" <<'PY'
+          python - "$WORK" "$GAME_DIR" <<'PY'
           import shutil
           import subprocess
           import sys
@@ -249,7 +213,6 @@ jobs:
 
           work = Path(sys.argv[1])
           game_dir = Path(sys.argv[2])
-          mod_dir = Path(sys.argv[3])
           package_extensions = {".nsp", ".xci", ".nsz", ".xcz"}
           archive_signatures = (
               b"Rar!\x1a\x07\x00",
@@ -301,20 +264,12 @@ jobs:
           process_download("game")
           process_download("update")
           process_download("dlc")
-
-          # Extract Mod archive if downloaded
-          mod_source = work / "mod.download"
-          if mod_source.exists():
-              subprocess.run(["unar", "-o", str(mod_dir), str(mod_source)], check=True)
-              mod_source.unlink()
-              print("Extracted mod archive to ModFiles")
           PY
 
           df -h "$RUNNER_TEMP" || true
           ls -la "$GAME_DIR"
-          ls -la "$MOD_DIR"
 
-      - name: Build unsigned IPA for iPhone 13 (separate RomFS, GL shaders, BC patch for GL)
+      - name: Build unsigned IPA and separate RomFS
         if: ${{ !inputs.diagnostics_only }}
         env:
           DM_GAME: ${{ inputs.profile_id }}
@@ -328,7 +283,6 @@ jobs:
         run: |
           set -euo pipefail
           GAME_DIR="$RUNNER_TEMP/GameFiles"
-          MOD_DIR="$RUNNER_TEMP/ModFiles"
           OUTPUT="$RUNNER_TEMP/NxNative.ipa"
           KEYS="$RUNNER_TEMP/nxnative/prod.keys"
           ENVF="$RUNNER_TEMP/bc.env"
@@ -511,10 +465,6 @@ jobs:
           DM_SHOW_FPS=1
           EOF
 
-          if [ -n "$(ls -A "$MOD_DIR" 2>/dev/null)" ]; then
-            echo "DM_MODS_DIR=mods" >> "$ENVF"
-          fi
-
           if [[ "${LOW_MEMORY_MODE:-false}" == "true" ]]; then
             cat <<'EOF' >> "$ENVF"
           DM_OPMODE=0
@@ -529,15 +479,14 @@ jobs:
               | grep -E '^DM_[A-Z0-9_]+=[^[:space:]]*$' >> "$ENVF" || true
           fi
 
-          echo "--- env baked into the app ---"
-          cat "$ENVF"
-
-          if [[ -f "$GAME_DIR/game.nsp" ]]; then
-            mv "$GAME_DIR/game.nsp" "$GAME_DIR/Game [$DM_GAME][v0].nsp"
-          fi
-          if [[ -f "$GAME_DIR/update.nsp" ]]; then
-            UPD_ID="${DM_GAME%000}800"
-            mv "$GAME_DIR/update.nsp" "$GAME_DIR/Update [$UPD_ID][v851968].nsp"
+          if [[ -n "${DM_GAME:-}" ]]; then
+            if [[ -f "$GAME_DIR/game.nsp" ]]; then
+              mv "$GAME_DIR/game.nsp" "$GAME_DIR/Game [$DM_GAME][v0].nsp"
+            fi
+            if [[ -f "$GAME_DIR/update.nsp" ]]; then
+              UPD_ID="${DM_GAME%000}800"
+              mv "$GAME_DIR/update.nsp" "$GAME_DIR/Update [$UPD_ID][v851968].nsp"
+            fi
           fi
 
           BUILD_SCRIPT="$(find . -maxdepth 5 -name "build_ipa_from_nsp.py" -not -path './own_repo/*' | head -n 1 || true)"
@@ -551,26 +500,6 @@ jobs:
             ROMFS_ARGS=(--romfs separate)
           fi
 
-          inject_mod() {
-            local ipa_path="$1"
-            if [ -n "$(ls -A "$MOD_DIR" 2>/dev/null)" ] && [ -s "$ipa_path" ]; then
-              echo "Injecting mods into $ipa_path for Title ID $DM_GAME..."
-              local tmp_ext="$RUNNER_TEMP/ipa_mod_ext"
-              rm -rf "$tmp_ext"
-              mkdir -p "$tmp_ext"
-              unzip -q "$ipa_path" -d "$tmp_ext"
-              local app_dir
-              app_dir=$(find "$tmp_ext/Payload" -maxdepth 1 -name "*.app" | head -n 1)
-              if [ -n "$app_dir" ]; then
-                mkdir -p "$app_dir/mods/$DM_GAME"
-                cp -rn "$MOD_DIR/"* "$app_dir/mods/$DM_GAME/" || true
-                (cd "$tmp_ext" && zip -qr "$ipa_path" Payload)
-                echo "Mod injection completed!"
-              fi
-              rm -rf "$tmp_ext"
-            fi
-          }
-
           run_packer() {
             local out="$1" rc
             set +e
@@ -582,7 +511,7 @@ jobs:
               --env-file "$ENVF" 2>&1 | tee "$RUNNER_TEMP/packer_try.log"
             rc=${PIPESTATUS[0]}
             if [[ "$rc" -ne 0 ]] && grep -q "Metal compiler is not the one the shaders were tested with" "$RUNNER_TEMP/packer_try.log"; then
-              echo "Retrying with --allow-other-metal (the lock file records no tested compiler)."
+              echo "Retrying with --allow-other-metal"
               python "$BUILD_SCRIPT" \
                 "$GAME_DIR" \
                 -k "$KEYS" \
@@ -598,10 +527,7 @@ jobs:
 
           echo "=== run 1: plain build ==="
           run_packer "$OUTPUT"
-          inject_mod "$OUTPUT"
-          ls -lh "$OUTPUT"
           cp "$OUTPUT" "$RUNNER_TEMP/NxNative-plain.ipa"
-          echo "run 1 (plain build): ok" > "$D/gl_capture_result.txt"
 
           CAP_TMP="$RUNNER_TEMP/gl_cap_in"
           rm -rf "$CAP_TMP"
@@ -616,27 +542,17 @@ jobs:
             fi
             CAP_COUNT="$(find "$CAP_TMP" -type f \( -name '*.vert' -o -name '*.frag' \) ! -path '*/__MACOSX/*' ! -name '._*' | wc -l | tr -d ' ')"
           fi
-          echo "captured GLSL files found: $CAP_COUNT"
 
           if [[ "$CAP_COUNT" -gt 0 ]]; then
-            PROFILE_DIR="$GAME_DIR/${DM_GAME}_build/profile/${DM_GAME}"
-            VER_DIR="$(find "$GAME_DIR/${DM_GAME}_build/extract" -maxdepth 1 -type d -name 'v*' | head -n 1)"
-            echo "profile folder: $PROFILE_DIR"
-            echo "version folder: $VER_DIR"
-            if [[ -z "$VER_DIR" ]]; then
-              echo "no extracted version folder found; skipping the GL build" >> "$D/gl_capture_result.txt"
-            else
+            BUILD_SUBDIR="$(find "$GAME_DIR" -maxdepth 1 -type d -name '*_build' | head -n 1)"
+            PROFILE_DIR="$(find "$BUILD_SUBDIR/profile" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)"
+            VER_DIR="$(find "$BUILD_SUBDIR/extract" -maxdepth 1 -type d -name 'v*' 2>/dev/null | head -n 1)"
+            if [[ -n "$VER_DIR" ]] && [[ -n "$PROFILE_DIR" ]]; then
               PATCH_OK=1
               if [[ "${PATCH_GL:-true}" == "true" ]]; then
-                if python "$GLPATCH/apply_gl_nobc.py" dm/gfx/gl/hle_gl.m 2>&1 | tee "$D/gl_nobc_patch.txt"; then
-                  git diff -- dm/gfx/gl/hle_gl.m > "$D/gl_nobc.diff" 2>&1 || true
-                  echo "GL BC patch: applied" >> "$D/gl_capture_result.txt"
-                else
+                if ! python "$GLPATCH/apply_gl_nobc.py" dm/gfx/gl/hle_gl.m; then
                   PATCH_OK=0
-                  echo "GL BC patch: NOT applied (anchor problem in dm/gfx/gl/hle_gl.m); run 2 skipped, NxNative.ipa is the plain build" >> "$D/gl_capture_result.txt"
                 fi
-              else
-                echo "GL BC patch: switched off" >> "$D/gl_capture_result.txt"
               fi
 
               if [[ "$PATCH_OK" -eq 1 ]]; then
@@ -644,60 +560,29 @@ jobs:
                 find "$CAP_TMP" -type f \( -name '*.vert' -o -name '*.frag' \) ! -path '*/__MACOSX/*' ! -name '._*' \
                   -exec cp {} "$VER_DIR/gl_capture/" \;
                 {
-                  echo "# GLSL sources captured on the iPhone with DM_GL_CAPTURE; <key>.vert / <key>.frag"
+                  echo "# GLSL sources"
                   (cd "$VER_DIR/gl_capture" && ls | grep -E '^[0-9a-f]{16}\.(vert|frag)$' | LC_ALL=C sort)
                 } > "$PROFILE_DIR/gl_capture.tsv"
-                COUNT="$(grep -vc '^#' "$PROFILE_DIR/gl_capture.tsv" || true)"
-                echo "using $COUNT captured GLSL sources"
 
-                echo "=== run 2: build with the captured GL shaders ==="
+                echo "=== run 2: build with captured GL shaders ==="
                 if run_packer "$RUNNER_TEMP/NxNative-gl.ipa"; then
-                  inject_mod "$RUNNER_TEMP/NxNative-gl.ipa"
-                  cp "$RUNNER_TEMP/packer_try.log" "$D/packer_run2_ok.log"
                   cp "$RUNNER_TEMP/NxNative-gl.ipa" "$OUTPUT"
-                  echo "run 2 (captured GL shaders, $COUNT sources): ok - NxNative.ipa is this build" >> "$D/gl_capture_result.txt"
                 else
-                  cp "$RUNNER_TEMP/packer_try.log" "$D/packer_run2_failed.log"
                   rm -f "$PROFILE_DIR/gl_capture.tsv"
                   cp "$RUNNER_TEMP/NxNative-plain.ipa" "$OUTPUT"
-                  echo "run 2 failed - NxNative.ipa is the plain build" >> "$D/gl_capture_result.txt"
                 fi
               fi
             fi
-          else
-            echo "no captured GLSL files found (gl_capture.zip in the repo root), or the option is off: plain build only" >> "$D/gl_capture_result.txt"
           fi
 
-          cat "$D/gl_capture_result.txt"
-          ls -lh "$OUTPUT"
-
-      - name: Collect shader diagnostics
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          D="$RUNNER_TEMP/diag"
-          mkdir -p "$D"
-          cp "$RUNNER_TEMP/bc.env" "$D/env_baked.txt" 2>/dev/null
-          df -h "$RUNNER_TEMP" > "$D/disk.txt" 2>&1
-          find "$RUNNER_TEMP/GameFiles" \
-            \( -path '*gl_capture*' -o -name 'gl_shaders*' -o -name 'shader_manifest*' -o -name '*.mvgl' \) \
-            -type f -exec ls -l {} + 2>/dev/null | head -n 400 > "$D/shader_files.txt"
-          find "$RUNNER_TEMP/GameFiles" -maxdepth 3 -name 'game.tsv' \
-            -exec cp {} "$D/game_profile.tsv" \; 2>/dev/null
-          ls -la "$D"
-          exit 0
-
-      - name: Publish results to a private release (no artifact quota)
-        if: always()
+      - name: Upload IPA and RomFS to Gofile
+        if: ${{ !inputs.diagnostics_only }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          PUBLISH_ROMFS: ${{ inputs.publish_romfs }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
         shell: bash
         run: |
-          set +e
-          shopt -s nullglob
-          OUT="$RUNNER_TEMP/release-files"
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/upload-files"
           mkdir -p "$OUT"
 
           if [[ -s "$RUNNER_TEMP/NxNative.ipa" ]]; then
@@ -707,49 +592,49 @@ jobs:
             cp "$RUNNER_TEMP/NxNative-plain.ipa" "$OUT/NxNative-plain.ipa"
           fi
 
-          mkdir -p "$RUNNER_TEMP/diag"
-          find "$RUNNER_TEMP" -path "$OUT" -prune -o -type f -iname '*romfs*' -exec ls -l {} + > "$RUNNER_TEMP/diag/romfs_search.txt" 2>&1
-          if [[ "${PUBLISH_ROMFS:-false}" == "true" ]]; then
-            ROMFS="$(find "$RUNNER_TEMP" -path "$OUT" -prune -o -type f \( -iname 'RomFS.img' -o -iname 'romfs*.img' \) -print 2>/dev/null | head -n 1)"
-            if [[ -n "$ROMFS" ]]; then
-              echo "RomFS found: $ROMFS"
-              RSIZE="$(wc -c < "$ROMFS" | tr -d ' ')"
-              echo "RomFS size: $RSIZE bytes"
-              shasum -a 256 "$ROMFS" | awk '{print $1 "  RomFS.img"}' > "$OUT/RomFS.sha256.txt"
-              if [[ "$RSIZE" -gt 2000000000 ]]; then
-                split -b 1900m "$ROMFS" "$OUT/RomFS.img.part-" && rm -f "$ROMFS"
-              else
-                mv "$ROMFS" "$OUT/RomFS.img"
-              fi
-            else
-              echo "RomFS.img was not found (see diag/romfs_search.txt)"
-            fi
-          fi
-
-          if [[ -d "$RUNNER_TEMP/diag" ]]; then
-            (cd "$RUNNER_TEMP" && zip -qr "$OUT/NxNative-Diagnostics.zip" diag)
-          fi
-
-          cd "$RUNNER_TEMP"
-          LOG_ITEMS=()
-          for p in GameFiles/*_build/logs GameFiles/*_build/profile GameFiles/*_survey/survey.md; do
-            LOG_ITEMS+=("$p")
-          done
-          if [[ ${#LOG_ITEMS[@]} -gt 0 ]]; then
-            zip -qr "$OUT/NxNative-Build-Logs.zip" "${LOG_ITEMS[@]}"
-          fi
-
-          ls -lh "$OUT"
-          if [[ -n "$(ls -A "$OUT")" ]]; then
-            TAG="build-${GITHUB_RUN_NUMBER}"
-            gh release create "$TAG" "$OUT"/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Build ${GITHUB_RUN_NUMBER}" \
-              --notes "Private build output (IPA, diagnostics, logs)"
+          ROMFS="$(find "$RUNNER_TEMP" -path "$OUT" -prune -o -type f \( -iname 'RomFS.img' -o -iname 'romfs*.img' \) -print 2>/dev/null | head -n 1)"
+          if [[ -n "$ROMFS" ]] && [[ -s "$ROMFS" ]]; then
+            echo "Found RomFS: $ROMFS"
+            mv "$ROMFS" "$OUT/RomFS.img"
           else
-            echo "Nothing to publish."
+            echo "::warning::RomFS.img was not found!"
           fi
-          exit 0
+
+          echo "### 📦 ลิงก์ดาวน์โหลดไฟล์จาก Gofile" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ชื่อไฟล์ | ขนาดไฟล์ | ลิงก์ดาวน์โหลด |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| :--- | :--- | :--- |" >> "$GITHUB_STEP_SUMMARY"
+
+          FOLDER_ID=""
+
+          for FILE in "$OUT"/*; do
+            [[ -f "$FILE" ]] || continue
+            FILENAME=$(basename "$FILE")
+            FILESIZE=$(du -h "$FILE" | cut -f1)
+            echo "Uploading $FILENAME ($FILESIZE) to Gofile..."
+
+            CURL_ARGS=(-sS -X POST "https://gofile.io" -F "file=@$FILE")
+            if [[ -n "${GOFILE_TOKEN:-}" ]]; then
+              CURL_ARGS+=(-H "Authorization: Bearer $GOFILE_TOKEN")
+            fi
+            if [[ -n "$FOLDER_ID" ]]; then
+              CURL_ARGS+=(-F "folderId=$FOLDER_ID")
+            fi
+
+            RESP=$(curl "${CURL_ARGS[@]}")
+            STATUS=$(echo "$RESP" | jq -r '.status // empty')
+
+            if [[ "$STATUS" == "ok" ]]; then
+              DL_PAGE=$(echo "$RESP" | jq -r '.data.downloadPage')
+              if [[ -z "$FOLDER_ID" ]]; then
+                FOLDER_ID=$(echo "$RESP" | jq -r '.data.parentFolder // empty')
+              fi
+              echo "✅ $FILENAME uploaded -> $DL_PAGE"
+              echo "| **$FILENAME** | $FILESIZE | [กดดาวน์โหลดที่นี่]($DL_PAGE) |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "❌ Failed to upload $FILENAME: $RESP"
+              echo "| **$FILENAME** | $FILESIZE | ❌ อัปโหลดล้มเหลว |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Clean up downloaded files and keys
         if: always()
@@ -758,7 +643,6 @@ jobs:
           rm -rf \
             "$RUNNER_TEMP/nxnative" \
             "$RUNNER_TEMP/GameFiles" \
-            "$RUNNER_TEMP/ModFiles" \
             "$RUNNER_TEMP/gl_cap_in" \
             "$RUNNER_TEMP/glpatch" \
-            "$RUNNER_TEMP/release-files"
+            "$RUNNER_TEMP/upload-files"
