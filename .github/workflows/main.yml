@@ -3,6 +3,31 @@ name: NxNative - iOS Builder (Gofile)
 on:
   workflow_dispatch:
     inputs:
+      game_url:
+        description: "Google Drive URL of Game (.nsp/.xci/.zip/.rar) - leave blank to use Secret"
+        required: false
+        type: string
+        default: ""
+      keys_url:
+        description: "Google Drive URL of prod.keys - leave blank to use Secret"
+        required: false
+        type: string
+        default: ""
+      update_url:
+        description: "Google Drive URL of Update (optional)"
+        required: false
+        type: string
+        default: ""
+      dlc_url:
+        description: "Google Drive URL of DLC (optional)"
+        required: false
+        type: string
+        default: ""
+      mod_url:
+        description: "Google Drive URL of Mod zip/rar/romfs (optional)"
+        required: false
+        type: string
+        default: ""
       device:
         description: "Choose the target device and texture support path"
         required: true
@@ -124,13 +149,14 @@ jobs:
           ls -la own_repo > "$D/own_repo_listing.txt" 2>&1 || true
           cat "$D/own_repo_listing.txt"
 
-      - name: Download game files and keys
+      - name: Download game files, keys, and mods
         if: ${{ !inputs.diagnostics_only }}
         env:
-          GAME_URL: ${{ secrets.Game_URL }}
-          UPDATE_URL: ${{ secrets.Update_URL }}
-          DLC_URL: ${{ secrets.DLC_URL }}
-          KEYS_URL: ${{ secrets.Keys_URL }}
+          GAME_URL: ${{ inputs.game_url || secrets.Game_URL }}
+          UPDATE_URL: ${{ inputs.update_url || secrets.Update_URL }}
+          DLC_URL: ${{ inputs.dlc_url || secrets.DLC_URL }}
+          KEYS_URL: ${{ inputs.keys_url || secrets.Keys_URL }}
+          MOD_URL: ${{ inputs.mod_url || secrets.Mod_URL }}
         shell: bash
         run: |
           set -euo pipefail
@@ -143,7 +169,7 @@ jobs:
             local file_id
 
             if [[ -z "${url:-}" ]]; then
-              echo "::error::A required download URL is empty."
+              echo "::error::A required download URL is empty. Please fill in game_url / keys_url or set GitHub Secrets."
               exit 1
             fi
 
@@ -157,7 +183,7 @@ jobs:
           query = parse_qs(parsed.query)
           file_id = None
 
-          if parsed.netloc.lower() in ("google.com", "google.com"):
+          if "google.com" in parsed.netloc.lower():
               match = re.search(r"/file/d/([^/]+)", parsed.path)
               if match:
                   file_id = match.group(1)
@@ -194,18 +220,23 @@ jobs:
             download_file "$DLC_URL" "$WORK/dlc.download"
           fi
 
+          if [[ -n "${MOD_URL:-}" ]]; then
+            download_file "$MOD_URL" "$WORK/mod.download"
+          fi
+
           chmod 600 "$WORK/prod.keys"
 
-      - name: Extract archives and prepare Game Packages
+      - name: Extract archives and prepare Game Packages & Mods
         if: ${{ !inputs.diagnostics_only }}
         shell: bash
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/nxnative"
           GAME_DIR="$RUNNER_TEMP/GameFiles"
-          mkdir -p "$GAME_DIR"
+          MOD_DIR="$RUNNER_TEMP/ModFiles"
+          mkdir -p "$GAME_DIR" "$MOD_DIR"
 
-          python - "$WORK" "$GAME_DIR" <<'PY'
+          python - "$WORK" "$GAME_DIR" "$MOD_DIR" <<'PY'
           import shutil
           import subprocess
           import sys
@@ -213,6 +244,7 @@ jobs:
 
           work = Path(sys.argv[1])
           game_dir = Path(sys.argv[2])
+          mod_dir = Path(sys.argv[3])
           package_extensions = {".nsp", ".xci", ".nsz", ".xcz"}
           archive_signatures = (
               b"Rar!\x1a\x07\x00",
@@ -247,6 +279,15 @@ jobs:
                   signature = f.read(0x110)
               is_archive = any(signature.startswith(magic) for magic in archive_signatures)
 
+              if label == "mod":
+                  if is_archive:
+                      subprocess.run(["unar", "-o", str(mod_dir), str(source)], check=True)
+                      source.unlink()
+                  else:
+                      shutil.move(str(source), str(mod_dir / "mod.nsp"))
+                  print("Prepared Mod files.")
+                  return
+
               if is_archive:
                   extract_dir = work / f"extracted-{label}"
                   extract_dir.mkdir(parents=True, exist_ok=True)
@@ -264,6 +305,7 @@ jobs:
           process_download("game")
           process_download("update")
           process_download("dlc")
+          process_download("mod")
           PY
 
           df -h "$RUNNER_TEMP" || true
@@ -283,6 +325,7 @@ jobs:
         run: |
           set -euo pipefail
           GAME_DIR="$RUNNER_TEMP/GameFiles"
+          MOD_DIR="$RUNNER_TEMP/ModFiles"
           OUTPUT="$RUNNER_TEMP/NxNative.ipa"
           KEYS="$RUNNER_TEMP/nxnative/prod.keys"
           ENVF="$RUNNER_TEMP/bc.env"
@@ -500,6 +543,11 @@ jobs:
             ROMFS_ARGS=(--romfs separate)
           fi
 
+          MOD_ARGS=()
+          if [[ -n "$(ls -A "$MOD_DIR" 2>/dev/null)" ]] && python "$BUILD_SCRIPT" --help 2>&1 | grep -q -- "--mod"; then
+            MOD_ARGS=(--mod "$MOD_DIR")
+          fi
+
           run_packer() {
             local out="$1" rc
             set +e
@@ -508,6 +556,7 @@ jobs:
               -k "$KEYS" \
               -o "$out" \
               "${ROMFS_ARGS[@]}" \
+              "${MOD_ARGS[@]}" \
               --env-file "$ENVF" 2>&1 | tee "$RUNNER_TEMP/packer_try.log"
             rc=${PIPESTATUS[0]}
             if [[ "$rc" -ne 0 ]] && grep -q "Metal compiler is not the one the shaders were tested with" "$RUNNER_TEMP/packer_try.log"; then
@@ -517,6 +566,7 @@ jobs:
                 -k "$KEYS" \
                 -o "$out" \
                 "${ROMFS_ARGS[@]}" \
+                "${MOD_ARGS[@]}" \
                 --env-file "$ENVF" \
                 --allow-other-metal 2>&1 | tee "$RUNNER_TEMP/packer_try.log"
               rc=${PIPESTATUS[0]}
@@ -643,6 +693,7 @@ jobs:
           rm -rf \
             "$RUNNER_TEMP/nxnative" \
             "$RUNNER_TEMP/GameFiles" \
+            "$RUNNER_TEMP/ModFiles" \
             "$RUNNER_TEMP/gl_cap_in" \
             "$RUNNER_TEMP/glpatch" \
             "$RUNNER_TEMP/upload-files"
