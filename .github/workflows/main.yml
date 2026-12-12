@@ -176,7 +176,7 @@ jobs:
           unzip -q "$OUT" -d "$W/ext"
           APP_DIR=$(find "$W/ext/Payload" -maxdepth 1 -name "*.app" | head -n 1)
 
-          # แยกไฟล์เกมทั้งหมดออกจากตัว .app
+          # แยกไฟล์เกมทั้งหมดออกจาก .app
           find "$APP_DIR" -type f \( -iname "*.img" -o -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" -o -iname "*.nup" -o -iname "*.tik" -o -iname "*.cert" \) -exec mv {} "$W/rom_out/" \;
 
           # สร้างไฟล์ตั้งค่า env.txt ตามรุ่นชิปและโหมดประสิทธิภาพ
@@ -197,10 +197,10 @@ jobs:
             cp "$APP_DIR/dm/env.txt" "$APP_DIR/env.txt"
             TID=$(ls "$RUNNER_TEMP/g" | grep -oE '0100[0-9A-Fa-f]{12}' | head -n 1 || echo "0100000000000000")
             mkdir -p "$APP_DIR/mods/$TID"
-            cp -rn "$W/mod/"* "$APP_DIR/mods/$TID/" || true
+            cp -r "$W/mod/"* "$APP_DIR/mods/$TID/" || true
           fi
 
-          # ตั้งค่าชื่อแอปและบังคับการหมุนจอแนวนอน
+          # ตั้งค่าชื่อแอปและบังคับการแสดงผลแนวนอน
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName NxNative BY GAMEDONG" "$APP_DIR/Info.plist" || true
           /usr/libexec/PlistBuddy -c "Delete :UISupportedInterfaceOrientations" "$APP_DIR/Info.plist" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations array" "$APP_DIR/Info.plist"
@@ -212,18 +212,29 @@ jobs:
           zip -qr "$W/NxNative_Lite.ipa" Payload
 
           # อัปโหลดขึ้น Gofile และแสดงลิงก์ดาวน์โหลด
-          SERVER=$(curl -s https://gofile.io | jq -r '.data.servers[0].name')
           AUTH_HEADER=()
-          [[ -n "$GOFILE_TOKEN" ]] && AUTH_HEADER=(-H "Authorization: Bearer $GOFILE_TOKEN")
+          if [ -n "$GOFILE_TOKEN" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer $GOFILE_TOKEN")
+          fi
 
           echo "=========================================="
-          IPA_RES=$(curl -s "${AUTH_HEADER[@]}" -F "file=@$W/NxNative_Lite.ipa" "https://${SERVER}.gofile.io/contents/uploadfile")
-          echo "✅ IPA Download Link: $(echo "$IPA_RES" | jq -r '.data.downloadPage')"
+          IPA_RES=$(curl -sS "${AUTH_HEADER[@]}" -F "file=@$W/NxNative_Lite.ipa" "https://gofile.io")
+          IPA_LINK=$(echo "$IPA_RES" | jq -r '.data.downloadPage // empty')
+          if [ -n "$IPA_LINK" ]; then
+            echo "✅ IPA Download Link: $IPA_LINK"
+          else
+            echo "⚠️ Upload IPA response: $IPA_RES"
+          fi
 
-          for rom_file in "$W/rom_out/"*; do
+          for rom_file in "$W/rom_out"/*; do
             if [ -f "$rom_file" ]; then
-              ROM_RES=$(curl -s "${AUTH_HEADER[@]}" -F "file=@$rom_file" "https://${SERVER}.gofile.io/contents/uploadfile")
-              echo "✅ ROM ($(basename "$rom_file")) Link: $(echo "$ROM_RES" | jq -r '.data.downloadPage')"
+              ROM_RES=$(curl -sS "${AUTH_HEADER[@]}" -F "file=@$rom_file" "https://gofile.io")
+              ROM_LINK=$(echo "$ROM_RES" | jq -r '.data.downloadPage // empty')
+              if [ -n "$ROM_LINK" ]; then
+                echo "✅ ROM ($(basename "$rom_file")) Link: $ROM_LINK"
+              else
+                echo "⚠️ Upload ROM response: $ROM_RES"
+              fi
             fi
           done
           echo "=========================================="
