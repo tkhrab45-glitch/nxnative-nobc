@@ -280,7 +280,7 @@ jobs:
           GLPATCH="$RUNNER_TEMP/glpatch"
           mkdir -p "$D" "$GLPATCH"
 
-          # 1. แพตช์แก้บั๊กคอมไพล์บน Xcode เวอร์ชันใหม่ (จากโค้ดตัวที่ 2)
+          # 1. แพตช์แก้บั๊กคอมไพล์บน Xcode เวอร์ชันใหม่
           cd nxnative
           python3 - <<'PY'
           import glob
@@ -312,7 +312,7 @@ jobs:
             python "$CHAIN" --header || true
           fi
 
-          # 2. เตรียมสคริปต์แพตช์ CPU BC Decoder สำหรับ OpenGL (จากโค้ดตัวที่ 1)
+          # 2. เตรียมสคริปต์แพตช์ CPU BC Decoder สำหรับ OpenGL
           cat > "$GLPATCH/nobc_core.h" <<'NOBC_CORE_EOF'
           /* CPU decoders for BC1/BC2/BC3/BC4/BC5 (unsigned). Self contained. */
           static inline void nobc_c565(uint16_t c, uint8_t *o) {
@@ -540,8 +540,8 @@ jobs:
               "$GAME_DIR" \
               -k "$KEYS" \
               -o "$out" \
-              "${ROMFS_ARGS[@]}" \
-              "${MOD_ARGS[@]}" \
+              ${ROMFS_ARGS[@]+"${ROMFS_ARGS[@]}"} \
+              ${MOD_ARGS[@]+"${MOD_ARGS[@]}"} \
               --env-file "$ENVF" 2>&1 | tee "$RUNNER_TEMP/packer_try.log"
             rc=${PIPESTATUS[0]}
             if [[ "$rc" -ne 0 ]] && grep -q "Metal compiler is not the one the shaders were tested with" "$RUNNER_TEMP/packer_try.log"; then
@@ -550,8 +550,8 @@ jobs:
                 "$GAME_DIR" \
                 -k "$KEYS" \
                 -o "$out" \
-                "${ROMFS_ARGS[@]}" \
-                "${MOD_ARGS[@]}" \
+                ${ROMFS_ARGS[@]+"${ROMFS_ARGS[@]}"} \
+                ${MOD_ARGS[@]+"${MOD_ARGS[@]}"} \
                 --env-file "$ENVF" \
                 --allow-other-metal 2>&1 | tee "$RUNNER_TEMP/packer_try.log"
               rc=${PIPESTATUS[0]}
@@ -675,7 +675,8 @@ jobs:
           fi
 
           # 4. อัปโหลดทุกไฟล์ในโฟลเดอร์ขึ้น Gofile
-          GF_URL="https://gofile.io"
+          GF_HOST="upload.gofile."
+          GF_URL="https://${GF_HOST}io/uploadfile"
           ARGS=(-sS -f)
           [[ -n "${GOFILE_TOKEN:-}" ]] && ARGS+=(-H "Authorization: Bearer $GOFILE_TOKEN")
 
