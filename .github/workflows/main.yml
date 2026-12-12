@@ -1,0 +1,229 @@
+name: NxNative - Separated IPA & Direct ROM Builder (Full Fixed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: "🔗 ลิงก์เกม (.nsp/.xci/.nsz/.xcz/.nup/.zip/.rar - หลาย Part คั่นด้วย ,)"
+        required: true
+        default: ""
+      keys_url:
+        description: "🔑 ลิงก์ไฟล์ prod.keys (Switch 2 ไม่ต้องใช้ แต่ใส่ไว้กันพลาดได้)"
+        required: true
+        default: ""
+      update_url:
+        description: "⬆️ ลิงก์ Update (ถ้ามี)"
+        required: false
+        default: ""
+      dlc_url:
+        description: "📦 ลิงก์ DLC (ถ้ามี)"
+        required: false
+        default: ""
+      mod_url:
+        description: "🛠️ ลิงก์ Mod .zip (ถ้ามี)"
+        required: false
+        default: ""
+      device:
+        description: "📱 รุ่นชิป (ต่ำกว่า A16 เลือก no-bc)"
+        type: choice
+        default: "A16 / A15 / A14 or older (no-bc)"
+        options:
+          - "A16 / A15 / A14 or older (no-bc)"
+          - "A17 Pro / M3 or newer (Native)"
+      performance_preset:
+        description: "⚡ โหมดความแรง / ประหยัด RAM"
+        type: choice
+        default: "Low RAM Saver (Handheld 0.65x 30FPS)"
+        options:
+          - "Low RAM Saver (Handheld 0.65x 30FPS)"
+          - "Balanced (Handheld 0.85x)"
+          - "Full Quality (Default)"
+      gofile_token:
+        description: "☁️ Gofile Token (ไม่ใส่ก็ได้ ระบบสร้าง Guest Token อัตโนมัติ)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - name: Clean disk
+        shell: bash
+        run: sudo rm -rf /Applications/Xcode_15*.app /Applications/Xcode_14*.app /Users/runner/Library/Developer/CoreSimulator/Volumes/* /Users/runner/hostedtoolcache/Android || true
+
+      - name: Checkout No-BC
+        if: startsWith(inputs.device, 'A16')
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative-nobc
+          ref: no-bc
+          path: nxnative
+
+      - name: Checkout Native
+        if: startsWith(inputs.device, 'A17')
+        uses: actions/checkout@v4
+        with:
+          repository: seedds/nxnative
+          ref: main
+          path: nxnative
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Tools
+        shell: bash
+        run: |
+          xcodebuild -downloadComponent MetalToolchain || true
+          brew install xcodegen zstd spirv-cross unar glslang jq
+          python -m pip install -U pip lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd gdown
+
+      - name: Download & Build IPA
+        env:
+          GAME_URL: ${{ inputs.game_url }}
+          KEYS_URL: ${{ inputs.keys_url }}
+          UPDATE_URL: ${{ inputs.update_url }}
+          DLC_URL: ${{ inputs.dlc_url }}
+          MOD_URL: ${{ inputs.mod_url }}
+          DEV: ${{ inputs.device }}
+          ALLOW_OTHER_METAL: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/w"; G="$RUNNER_TEMP/g"; OUT="$RUNNER_TEMP/NxNative.ipa"
+          mkdir -p "$W/dl" "$G" "$W/rom_out"
+          python3 -c '
+          import os, re, shutil, subprocess
+          from pathlib import Path
+          from urllib.parse import urlparse, parse_qs
+          w, g = Path(os.environ["RUNNER_TEMP"])/"w", Path(os.environ["RUNNER_TEMP"])/"g"
+          def dl(raw, pfx):
+              for i, u in enumerate([x.strip() for x in re.split(r"[\n,\s]+", raw) if x.strip()], 1):
+                  p = urlparse(u); q = parse_qs(p.query)
+                  m = re.search(r"/file/d/([^/]+)", p.path) if "google" in p.netloc else None
+                  fid = m.group(1) if m else (q["id"][0] if q.get("id") else (u if re.fullmatch(r"[-A-Za-z0-9_]{20,}", u) else None))
+                  d = w/"dl"/f"{pfx}_{i}"; d.mkdir(parents=True, exist_ok=True)
+                  if fid: subprocess.run(["gdown", fid, "-O", str(d)+"/"], check=True)
+                  else: subprocess.run(["curl", "-fL", "--retry", "3", u, "-o", str(d/(os.path.basename(p.path) or f"{pfx}_{i}.bin"))], check=True)
+          def sep(lbl):
+              st = w/f"st_{lbl}"; st.mkdir(parents=True, exist_ok=True)
+              for pd in sorted((w/"dl").glob(f"{lbl}_*")):
+                  for f in pd.iterdir():
+                      if f.is_file(): shutil.move(str(f), str(st/f.name))
+              files = sorted(st.iterdir())
+              if not files: return
+              exts = {".nsp",".xci",".nsz",".xcz",".nup"}
+              arc = next((f for f in files if f.suffix.lower() in {".zip",".rar",".7z",".001"} or re.search(r"\.part0*1\.rar$", f.name.lower())), None)
+              if arc:
+                  ed = w/f"ex_{lbl}"; ed.mkdir(parents=True, exist_ok=True)
+                  subprocess.run(["unar", "-o", str(ed), str(arc)], check=True)
+                  for p in sorted(x for x in ed.rglob("*") if x.is_file() and x.suffix.lower() in exts):
+                      shutil.copy2(p, g/(p.name if not (g/p.name).exists() else f"{lbl}_{p.name}"))
+              else:
+                  for i, s in enumerate(files, 1):
+                      shutil.copy2(s, g/(s.name if s.suffix.lower() in exts else f"{lbl}_{i}.nsp"))
+          dl(os.environ["GAME_URL"], "game"); sep("game")
+          dl(os.environ["KEYS_URL"], "keys")
+          key_file = next(x for x in (w/"dl"/"keys_1").rglob("*") if x.is_file())
+          shutil.copy2(key_file, w/"prod.keys")
+          for l, k in [("upd","UPDATE_URL"),("dlc","DLC_URL")]:
+              if os.environ.get(k,"").strip(): dl(os.environ[k], l); sep(l)
+          if os.environ.get("MOD_URL","").strip():
+              dl(os.environ["MOD_URL"], "mod"); (w/"mod").mkdir(exist_ok=True)
+              mod_file = next(x for x in (w/"dl"/"mod_1").rglob("*") if x.is_file())
+              subprocess.run(["unar", "-o", str(w/"mod"), str(mod_file)], check=True)
+          '
+          cd nxnative
+          if [[ "$DEV" == A16* ]]; then
+          python3 -c '
+          import glob
+          bad = ("reactiveMaskTextureUsage", "reactiveTextureUsage", "outputResolutionMotionVectorsEnabled", "colorContentOffset", "depthContentOffset", "motionContentOffset", "reactiveMaskContentOffset", "outputOffset")
+          for p in glob.glob("**/*nvn_mtl.m", recursive=True):
+              lines = open(p, errors="replace").read().splitlines(keepends=True)
+              open(p, "w").write("".join(l[:len(l)-len(l.lstrip())] + "u = sc.reactiveTextureUsage;\n" if "else u = sc.reactiveTextureUsage;" in l else ("// " + l if any(b in l for b in bad) and not l.lstrip().startswith("//") else l) for l in lines))
+          for p in glob.glob("**/*DmGamepad.m", recursive=True):
+              lines = open(p, errors="replace").read().splitlines(keepends=True)
+              open(p, "w").write("".join(("// " + l if "deviceMotionBody" in l and not l.lstrip().startswith("//") else l) for l in lines))
+          '
+          fi
+          CHAIN="$(find . -name dmsh_chain.py -type f -print -quit)"
+          [[ -n "$CHAIN" ]] && python "$CHAIN" --update-lock && python "$CHAIN" --header || true
+          MAIN_TID=$(ls "$G" | grep -oE '0100[0-9A-Fa-f]{12}' | grep -E '000$' | head -n 1 || true)
+          CMD=(python3 scripts/build_ipa_from_nsp.py "$G" -o "$OUT" -k "$W/prod.keys" --allow-other-metal)
+          [[ -n "$MAIN_TID" ]] && CMD+=(--title-id "$MAIN_TID")
+          if python3 scripts/build_ipa_from_nsp.py --help | grep -q -- "--skip-shader-capture"; then
+            CMD+=(--skip-shader-capture)
+          elif python3 scripts/build_ipa_from_nsp.py --help | grep -q -- "--no-shader-capture"; then
+            CMD+=(--no-shader-capture)
+          fi
+          "${CMD[@]}"
+
+      - name: Separate ROM & Upload Gofile
+        env:
+          GOFILE_TOKEN: ${{ inputs.gofile_token }}
+          PRESET: ${{ inputs.performance_preset }}
+          DEV: ${{ inputs.device }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/w"; OUT="$RUNNER_TEMP/NxNative.ipa"
+          mkdir -p "$W/ext" "$W/rom_out"
+          unzip -q "$OUT" -d "$W/ext"
+          APP_DIR=$(find "$W/ext/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+
+          # แยกไฟล์เกมทั้งหมดออกจากตัว .app
+          find "$APP_DIR" -type f \( -iname "*.img" -o -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" -o -iname "*.nup" -o -iname "*.tik" -o -iname "*.cert" \) -exec mv {} "$W/rom_out/" \;
+
+          # สร้างไฟล์ตั้งค่า env.txt ตามรุ่นชิปและโหมดประสิทธิภาพ
+          mkdir -p "$APP_DIR/dm"
+          {
+            [[ "$PRESET" == *"Low RAM"* ]] && echo "DM_ALIAS_SIZE=0x100000000" || echo "DM_ALIAS_SIZE=0x200000000"
+            if [[ "$DEV" == A16* ]]; then
+              printf "DM_PROF_TEX_BC_CPU=1\nDM_DISABLE_BC=1\nDM_DISABLE_METALFX=1\n"
+            fi
+            [[ "$PRESET" == *"Balanced"* ]] && printf "DM_OPMODE=0\nDM_RENDER_SCALE=0.85\n"
+            [[ "$PRESET" == *"Low RAM"* ]] && printf "DM_OPMODE=0\nDM_RENDER_SCALE=0.65\nDM_FPS_TARGET=30\nDM_FPS_LIMIT=30\n"
+          } > "$APP_DIR/dm/env.txt"
+          cp "$APP_DIR/dm/env.txt" "$APP_DIR/env.txt"
+
+          # ติดตั้ง Mod (ถ้ามี)
+          if [ -d "$W/mod" ]; then
+            echo "DM_MODS_DIR=mods" >> "$APP_DIR/dm/env.txt"
+            cp "$APP_DIR/dm/env.txt" "$APP_DIR/env.txt"
+            TID=$(ls "$RUNNER_TEMP/g" | grep -oE '0100[0-9A-Fa-f]{12}' | head -n 1 || echo "0100000000000000")
+            mkdir -p "$APP_DIR/mods/$TID"
+            cp -rn "$W/mod/"* "$APP_DIR/mods/$TID/" || true
+          fi
+
+          # ตั้งค่าชื่อแอปและบังคับการหมุนจอแนวนอน
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName NxNative BY GAMEDONG" "$APP_DIR/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Delete :UISupportedInterfaceOrientations" "$APP_DIR/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations array" "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations:0 string UIInterfaceOrientationLandscapeLeft" "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations:1 string UIInterfaceOrientationLandscapeRight" "$APP_DIR/Info.plist"
+
+          # บีบอัดกลับเป็นไฟล์ .ipa ขนาดเล็ก
+          cd "$W/ext"
+          zip -qr "$W/NxNative_Lite.ipa" Payload
+
+          # อัปโหลดขึ้น Gofile และแสดงลิงก์ดาวน์โหลด
+          SERVER=$(curl -s https://gofile.io | jq -r '.data.servers[0].name')
+          AUTH_HEADER=()
+          [[ -n "$GOFILE_TOKEN" ]] && AUTH_HEADER=(-H "Authorization: Bearer $GOFILE_TOKEN")
+
+          echo "=========================================="
+          IPA_RES=$(curl -s "${AUTH_HEADER[@]}" -F "file=@$W/NxNative_Lite.ipa" "https://${SERVER}.gofile.io/contents/uploadfile")
+          echo "✅ IPA Download Link: $(echo "$IPA_RES" | jq -r '.data.downloadPage')"
+
+          for rom_file in "$W/rom_out/"*; do
+            if [ -f "$rom_file" ]; then
+              ROM_RES=$(curl -s "${AUTH_HEADER[@]}" -F "file=@$rom_file" "https://${SERVER}.gofile.io/contents/uploadfile")
+              echo "✅ ROM ($(basename "$rom_file")) Link: $(echo "$ROM_RES" | jq -r '.data.downloadPage')"
+            fi
+          done
+          echo "=========================================="
