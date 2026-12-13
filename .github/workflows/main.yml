@@ -273,12 +273,13 @@ jobs:
           set -euo pipefail
           GAME_DIR="$RUNNER_TEMP/GameFiles"
           MOD_DIR="$RUNNER_TEMP/ModFiles"
+          WORK_DIR="$RUNNER_TEMP/nx_work"
           OUTPUT="$RUNNER_TEMP/NxNative.ipa"
           KEYS="$RUNNER_TEMP/w/prod.keys"
           ENVF="$RUNNER_TEMP/bc.env"
           D="$RUNNER_TEMP/diag"
           GLPATCH="$RUNNER_TEMP/glpatch"
-          mkdir -p "$D" "$GLPATCH"
+          mkdir -p "$D" "$GLPATCH" "$WORK_DIR"
 
           # 1. แพตช์แก้บั๊กคอมไพล์บน Xcode เวอร์ชันใหม่
           cd nxnative
@@ -529,8 +530,8 @@ jobs:
           fi
 
           MOD_ARGS=()
-          if [[ -n "$(ls -A "$MOD_DIR" 2>/dev/null)" ]] && python "$BUILD_SCRIPT" --help 2>&1 | grep -q -- "--mod"; then
-            MOD_ARGS=(--mod "$MOD_DIR")
+          if [[ -n "$(ls -A "$MOD_DIR" 2>/dev/null)" ]] && python "$BUILD_SCRIPT" --help 2>&1 | grep -q -- "--romfs-overlay"; then
+            MOD_ARGS=(--romfs-overlay "$MOD_DIR")
           fi
 
           run_packer() {
@@ -539,6 +540,8 @@ jobs:
             python "$BUILD_SCRIPT" \
               "$GAME_DIR" \
               -k "$KEYS" \
+              --work-dir "$WORK_DIR" \
+              --keep-extracted \
               -o "$out" \
               ${ROMFS_ARGS[@]+"${ROMFS_ARGS[@]}"} \
               ${MOD_ARGS[@]+"${MOD_ARGS[@]}"} \
@@ -549,6 +552,8 @@ jobs:
               python "$BUILD_SCRIPT" \
                 "$GAME_DIR" \
                 -k "$KEYS" \
+                --work-dir "$WORK_DIR" \
+                --keep-extracted \
                 -o "$out" \
                 ${ROMFS_ARGS[@]+"${ROMFS_ARGS[@]}"} \
                 ${MOD_ARGS[@]+"${MOD_ARGS[@]}"} \
@@ -578,12 +583,17 @@ jobs:
             fi
             CAP_COUNT="$(find "$CAP_TMP" -type f \( -name '*.vert' -o -name '*.frag' \) ! -path '*/__MACOSX/*' ! -name '._*' | wc -l | tr -d ' ')"
           fi
+          echo "Captured shader files found: $CAP_COUNT" >> "$D/gl_capture_result.txt"
 
           if [[ "$CAP_COUNT" -gt 0 ]]; then
-            BUILD_SUBDIR="$(find "$GAME_DIR" -maxdepth 1 -type d -name '*_build' | head -n 1)"
-            PROFILE_DIR="$(find "$BUILD_SUBDIR/profile" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)"
-            VER_DIR="$(find "$BUILD_SUBDIR/extract" -maxdepth 1 -type d -name 'v*' 2>/dev/null | head -n 1)"
-            if [[ -n "$VER_DIR" ]] && [[ -n "$PROFILE_DIR" ]]; then
+            PROFILE_DIR="$WORK_DIR/profile"
+            if [[ -d "$PROFILE_DIR" ]] && [[ -n "$(find "$PROFILE_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]]; then
+              PROFILE_DIR="$(find "$PROFILE_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+            fi
+            VER_DIR="$(find "$WORK_DIR/extract" -maxdepth 1 -type d -name 'v*' 2>/dev/null | head -n 1)"
+            echo "WORK_DIR=$WORK_DIR | PROFILE_DIR=$PROFILE_DIR | VER_DIR=$VER_DIR" >> "$D/gl_capture_result.txt"
+
+            if [[ -n "$VER_DIR" ]] && [[ -d "$PROFILE_DIR" ]]; then
               PATCH_OK=1
               if [[ "${PATCH_GL:-true}" == "true" ]] && [[ "$DEV" == A16* ]]; then
                 if python "$GLPATCH/apply_gl_nobc.py" dm/gfx/gl/hle_gl.m 2>&1 | tee "$D/gl_nobc_patch.txt"; then
@@ -595,9 +605,10 @@ jobs:
               fi
 
               if [[ "$PATCH_OK" -eq 1 ]]; then
-                mkdir -p "$VER_DIR/gl_capture"
+                mkdir -p "$VER_DIR/gl_capture" "$PROFILE_DIR/gl_capture"
                 find "$CAP_TMP" -type f \( -name '*.vert' -o -name '*.frag' \) ! -path '*/__MACOSX/*' ! -name '._*' \
-                  -exec cp {} "$VER_DIR/gl_capture/" \;
+                  -exec cp {} "$VER_DIR/gl_capture/" \; \
+                  -exec cp {} "$PROFILE_DIR/gl_capture/" \;
                 {
                   echo "# GLSL sources captured on iPhone"
                   (cd "$VER_DIR/gl_capture" && ls | grep -E '^[0-9a-f]{16}\.(vert|frag)$' | LC_ALL=C sort)
@@ -614,6 +625,8 @@ jobs:
                   echo "run 2 failed - kept plain build" >> "$D/gl_capture_result.txt"
                 fi
               fi
+            else
+              echo "Skipping run 2: VER_DIR or PROFILE_DIR missing" >> "$D/gl_capture_result.txt"
             fi
           fi
           cat "$D/gl_capture_result.txt"
@@ -707,4 +720,4 @@ jobs:
           echo "### 🎉 Gofile Folder Link (Lite IPA + Full RomFS.img): [$LINK1]($LINK1)" >> "$GITHUB_STEP_SUMMARY"
 
           # ล้างไฟล์ชั่วคราว
-          rm -rf "$W" "$RUNNER_TEMP/GameFiles" "$RUNNER_TEMP/ModFiles" "$RUNNER_TEMP/gl_cap_in" "$RUNNER_TEMP/glpatch" "$OUT_DIR" "$RUNNER_TEMP/"*.ipa
+          rm -rf "$W" "$RUNNER_TEMP/GameFiles" "$RUNNER_TEMP/ModFiles" "$RUNNER_TEMP/gl_cap_in" "$RUNNER_TEMP/glpatch" "$WORK_DIR" "$OUT_DIR" "$RUNNER_TEMP/"*.ipa
